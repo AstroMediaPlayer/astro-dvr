@@ -91,6 +91,7 @@ export function toPublicRecording(rec: RecordingRecord): PublicRecording {
     fileSizeBytes: rec.fileSizeBytes,
     fileName: rec.fileName,
     ...(rec.error ? { error: rec.error } : {}),
+    ...(rec.recurrence ? { recurrence: rec.recurrence } : {}),
     streamPath: `/api/recordings/${encodeURIComponent(rec.id)}/stream`,
   };
 }

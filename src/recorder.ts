@@ -24,6 +24,16 @@ interface ActiveJob {
   exitPromise: Promise<void>;
 }
 
+/** Same local weekday and clock time, 7 days later (setDate keeps local time across DST changes). Skips ahead if still in the past. */
+export function nextWeeklyWindow(startMs: number, endMs: number, nowMs: number): { start: number; end: number } {
+  const duration = Math.max(60_000, endMs - startMs);
+  const s = new Date(startMs);
+  do {
+    s.setDate(s.getDate() + 7);
+  } while (s.getTime() + duration <= nowMs + 5_000);
+  return { start: s.getTime(), end: s.getTime() + duration };
+}
+
 export function isValidStreamUrl(urlStr: string): boolean {
   try {
     const u = new URL(urlStr);
@@ -188,8 +198,12 @@ export class DvrRecorder {
     const postPadSec = Math.max(0, Math.min(3600, Math.floor(input.postPadSec ?? 0)));
     const effectiveStartMs = startMs - prePadSec * 1000;
     const effectiveEndMs = endMs + postPadSec * 1000;
-    if (effectiveEndMs <= Date.now() + 5_000) {
+    const recurrence = input.recurrence === "weekly" ? "weekly" : "none";
+    if (effectiveEndMs <= Date.now() + 5_000 && recurrence !== "weekly") {
       throw new Error("Scheduled end time is already in the past");
+    }
+    if (input.recurrence !== undefined && input.recurrence !== "none" && input.recurrence !== "weekly") {
+      throw new Error("Invalid recurrence: use 'none' or 'weekly'");
     }
 
     const title = (input.title || "").trim() || (input.channelName || "").trim() || "Scheduled Recording";
@@ -213,13 +227,54 @@ export class DvrRecorder {
       ...(input.headers ? { headers: input.headers } : {}),
       prePadSec,
       postPadSec,
+      recurrence,
+      scheduledStartAt: new Date(effectiveStartMs).toISOString(),
     };
+    // A weekly show already airing (or already over) is recorded from now; a show that ended rolls to next week.
+    if (recurrence === "weekly" && effectiveEndMs <= Date.now() + 5_000) {
+      const next = nextWeeklyWindow(effectiveStartMs, effectiveEndMs, Date.now());
+      record.startAt = new Date(next.start).toISOString();
+      record.endAt = new Date(next.end).toISOString();
+      record.scheduledStartAt = record.startAt;
+      record.fileName = buildRecordingFileName(channelName, title, id, new Date(next.start));
+    }
 
     await this.store.upsert(record);
-    if (effectiveStartMs <= Date.now()) {
+    if (Date.parse(record.startAt) <= Date.now()) {
       await this.tickScheduler();
     }
     return this.store.get(id) ?? record;
+  }
+
+  /** Weekly series: add next week's occurrence unless one is already scheduled for that time. */
+  private async queueNextWeekly(rec: RecordingRecord): Promise<void> {
+    const baseStart = Date.parse(rec.scheduledStartAt ?? rec.startAt);
+    if (!Number.isFinite(baseStart)) return;
+    const plannedEnd = Date.parse(rec.endAt);
+    const next = nextWeeklyWindow(baseStart, Number.isFinite(plannedEnd) && plannedEnd > baseStart ? plannedEnd : baseStart + 3600_000, Date.now());
+    const exists = this.store.list().some((r) => r.status === "scheduled" && r.recurrence === "weekly" && r.streamUrl === rec.streamUrl && r.title === rec.title && Math.abs(Date.parse(r.startAt) - next.start) < 60_000);
+    if (exists || !rec.streamUrl) return;
+    const id = crypto.randomUUID();
+    const nextRec: RecordingRecord = {
+      id,
+      title: rec.title,
+      channelName: rec.channelName,
+      ...(rec.channelLogo ? { channelLogo: rec.channelLogo } : {}),
+      status: "scheduled",
+      startAt: new Date(next.start).toISOString(),
+      endAt: new Date(next.end).toISOString(),
+      createdAt: new Date().toISOString(),
+      durationSec: 0,
+      fileSizeBytes: 0,
+      fileName: buildRecordingFileName(rec.channelName, rec.title, id, new Date(next.start)),
+      streamUrl: rec.streamUrl,
+      ...(rec.headers ? { headers: rec.headers } : {}),
+      prePadSec: rec.prePadSec,
+      postPadSec: rec.postPadSec,
+      recurrence: "weekly",
+      scheduledStartAt: new Date(next.start).toISOString(),
+    };
+    await this.store.upsert(nextRec);
   }
 
   async tickScheduler(): Promise<void> {
@@ -229,6 +284,7 @@ export class DvrRecorder {
       const startMs = Date.parse(rec.startAt);
       const endMs = Date.parse(rec.endAt);
       if (endMs <= now) {
+        if (rec.recurrence === "weekly") await this.queueNextWeekly(rec);
         rec.status = "failed";
         rec.error = "Missed scheduled recording window";
         await this.store.upsert(rec);
@@ -247,8 +303,10 @@ export class DvrRecorder {
           await this.store.upsert(rec);
           continue;
         }
+        if (rec.recurrence === "weekly") await this.queueNextWeekly(rec);
         rec.error = undefined;
         rec.status = "recording";
+        rec.scheduledStartAt = rec.scheduledStartAt ?? rec.startAt;
         rec.startAt = new Date(now).toISOString();
         await this.store.upsert(rec);
         this.launchFfmpeg(rec, Math.max(5_000, endMs - now));

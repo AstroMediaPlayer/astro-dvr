@@ -54,6 +54,7 @@ RECORDINGS_DIR="$HOME/Movies/AstroDVR" node dist/index.js
 | `GET` | `/api/recordings` | List recordings sorted by active, upcoming scheduled, and newest |
 | `POST` | `/api/recordings/start` | Start an immediate recording |
 | `POST` | `/api/recordings/schedule` | Schedule a future recording |
+  - Optional `"recurrence": "weekly"` records the same show every week at the same local weekday and time (kept across daylight-saving changes). When a weekly recording starts, next week's occurrence is scheduled automatically and saved with the state. Deleting (`DELETE /api/recordings/:id`) or stopping a scheduled weekly recording cancels the series. Recordings carry `recurrence`.
 | `POST` | `/api/recordings/:id/stop` | Cleanly finalize an active recording (or cancel a scheduled one) |
 | `DELETE` | `/api/recordings/:id` | Stop (if active), remove record, and delete the `.ts` file |
 | `GET` | `/api/recordings/:id/stream` | Stream recording (`video/mp2t`) with HTTP `Range` support |

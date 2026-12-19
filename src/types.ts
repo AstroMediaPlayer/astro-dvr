@@ -1,3 +1,5 @@
+export type RecordingRecurrence = "none" | "weekly";
+
 export type RecordingStatus =
   | "scheduled"
   | "recording"
@@ -18,11 +20,14 @@ export interface RecordingRecord {
   fileSizeBytes: number;
   fileName: string;
   error?: string;
+  recurrence?: RecordingRecurrence;
   // Internal fields persisted for scheduled jobs, stripped from API responses
   streamUrl?: string;
   headers?: Record<string, string>;
   prePadSec?: number;
   postPadSec?: number;
+  /** Planned start (before the actual start overwrote startAt), used to compute the next weekly occurrence. */
+  scheduledStartAt?: string;
 }
 
 export interface PublicRecording {
@@ -39,6 +44,7 @@ export interface PublicRecording {
   fileName: string;
   error?: string;
   streamPath: string;
+  recurrence?: RecordingRecurrence;
 }
 
 export interface StartRecordingInput {
@@ -61,6 +67,7 @@ export interface ScheduleRecordingInput {
   prePadSec?: number;
   postPadSec?: number;
   headers?: Record<string, string>;
+  recurrence?: RecordingRecurrence;
 }
 
 export interface DvrConfig {
