@@ -1,6 +1,9 @@
 services:
   astro-dvr:
-    build: .
+    # Prebuilt multi-arch image (linux/amd64 + linux/arm64). No build step needed.
+    image: ghcr.io/astromediaplayer/astro-dvr:latest
+    # To build from source instead, comment out "image:" above and uncomment:
+    # build: .
     container_name: astro-dvr
     restart: unless-stopped
     ports:
@@ -10,6 +13,14 @@ services:
       # Optional: set a secret token if you want to require authentication on your LAN.
       # Leave blank for open LAN access (easiest on Apple TV).
       - ASTRO_DVR_TOKEN=
+      # Where recordings (.ts files) are written inside the container.
       - RECORDINGS_DIR=/recordings
+      # Where the schedule/state file (.astro-dvr-state.json) is kept.
+      # Defaults to RECORDINGS_DIR. Point it at the /state volume below if your
+      # recordings folder is on an external drive that may be unplugged.
+      # - STATE_DIR=/state
     volumes:
+      # Left side = folder on your NAS/computer, right side = inside the container.
       - ./recordings:/recordings
+      # Optional state volume (uncomment together with STATE_DIR above):
+      # - ./state:/state
