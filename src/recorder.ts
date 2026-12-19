@@ -44,6 +44,15 @@ export function isValidStreamUrl(urlStr: string): boolean {
   }
 }
 
+/** HLS playlist inputs (.m3u8, ignoring query/hash). */
+export function isHlsInput(streamUrl: string): boolean {
+  try {
+    return new URL(streamUrl).pathname.toLowerCase().endsWith(".m3u8");
+  } catch {
+    return /\.m3u8(?:[?#]|$)/i.test(streamUrl);
+  }
+}
+
 export const DEFAULT_USER_AGENT = "VLC/3.0.21 LibVLC/3.0.21";
 
 /** TLS certificate checks for https inputs are off unless ASTRO_DVR_TLS_VERIFY=1. */
@@ -51,10 +60,24 @@ export function tlsVerifyDisabled(): boolean {
   return process.env.ASTRO_DVR_TLS_VERIFY !== "1";
 }
 
-/** Point OpenSSL at the macOS CA bundle when the caller did not choose one. */
+export const CA_BUNDLES = [
+  "/etc/ssl/cert.pem",
+  "/etc/ssl/certs/ca-certificates.crt",
+  "/etc/pki/tls/certs/ca-bundle.crt",
+  "/etc/ssl/ca-bundle.pem",
+  "/usr/local/share/certs/ca-root-nss.crt",
+];
+
+/** Point OpenSSL at the system CA bundle when the caller did not choose one. */
 export function ffmpegEnv(base: NodeJS.ProcessEnv = process.env, exists: (p: string) => boolean = existsSync): NodeJS.ProcessEnv {
   const env = { ...base };
-  if (!env.SSL_CERT_FILE && exists("/etc/ssl/cert.pem")) env.SSL_CERT_FILE = "/etc/ssl/cert.pem";
+  if (!env.SSL_CERT_FILE) {
+    // macOS, then common Linux/NAS locations, so static FFmpeg builds (which look for CAs under a
+    // build-time path) can verify the playlist host and the separate HLS segment hosts.
+    for (const candidate of CA_BUNDLES) {
+      if (exists(candidate)) { env.SSL_CERT_FILE = candidate; break; }
+    }
+  }
   return env;
 }
 
@@ -65,7 +88,10 @@ export function buildFfmpegArgs(
 ): string[] {
   const args: string[] = ["-hide_banner", "-loglevel", "error"];
   const isHttp = streamUrl.startsWith("http://") || streamUrl.startsWith("https://");
-  if (isHttp) {
+  // -reconnect wraps the input in FFmpeg's http reconnect layer. For an HLS playlist that layer
+  // re-opens the .m3u8 at end-of-file and the HLS demuxer never gets to fetch segments
+  // ("Error when loading first segment", 0 bytes written). HLS reloads its playlist by itself.
+  if (isHttp && !isHlsInput(streamUrl)) {
     args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
   }
   // Static macOS FFmpeg builds (OpenSSL) look for CAs under a build-time path missing on the Mac,
