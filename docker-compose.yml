@@ -13,6 +13,10 @@ services:
       # Optional: set a secret token if you want to require authentication on your LAN.
       # Leave blank for open LAN access (easiest on Apple TV).
       - ASTRO_DVR_TOKEN=
+      # Auto-delete finished recordings older than this many days (default 14).
+      # Recordings marked "Do Not Delete" (Keep) in Astro are never auto-deleted.
+      # Set to 0 to never auto-delete. Can also be changed in Astro > Settings > DVR Server.
+      - AUTO_DELETE_DAYS=14
       # Where recordings (.ts files) are written inside the container.
       - RECORDINGS_DIR=/recordings
       # Where the schedule/state file (.astro-dvr-state.json) is kept.

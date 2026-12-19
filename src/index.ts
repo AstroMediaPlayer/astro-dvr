@@ -15,7 +15,14 @@ const config: DvrConfig = {
   defaultDurationMinutes: Number(process.env.DEFAULT_DURATION_MINUTES || 120),
   maxDurationMinutes: Number(process.env.MAX_DURATION_MINUTES || 720),
   schedulerIntervalMs: Number(process.env.SCHEDULER_INTERVAL_MS || 5000),
+  autoDeleteDays: parseAutoDeleteDays(process.env.AUTO_DELETE_DAYS),
 };
+
+function parseAutoDeleteDays(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 14;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : 14;
+}
 
 const dvr = await createDvrServer(config);
 const { host, port } = await dvr.start();

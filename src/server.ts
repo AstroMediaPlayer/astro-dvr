@@ -8,7 +8,12 @@ import {
   resolveSafeFilePath,
   toPublicRecording,
 } from "./store.js";
+import { isValidAutoDeleteDays } from "./store.js";
 import type { DvrConfig, ScheduleRecordingInput, StartRecordingInput } from "./types.js";
+
+export const DEFAULT_AUTO_DELETE_DAYS = 14;
+export const DEFAULT_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const VERSION = "1.0.0";
 
@@ -19,7 +24,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
     "Content-Length": Buffer.byteLength(payload),
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Headers": "Authorization, Content-Type",
-    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
   });
   res.end(payload);
 }
@@ -71,6 +76,8 @@ export interface DvrServerInstance {
   recorder: DvrRecorder;
   start(): Promise<{ host: string; port: number }>;
   close(): Promise<void>;
+  runCleanup(): Promise<string[]>;
+  getAutoDeleteDays(): number;
 }
 
 export async function createDvrServer(config: DvrConfig): Promise<DvrServerInstance> {
@@ -78,13 +85,50 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
   await store.init();
   const recorder = new DvrRecorder(store, config);
 
+  const envDefaultDays = isValidAutoDeleteDays(config.autoDeleteDays)
+    ? (config.autoDeleteDays as number)
+    : DEFAULT_AUTO_DELETE_DAYS;
+
+  const getAutoDeleteDays = (): number => {
+    const stored = store.getSettings().autoDeleteDays;
+    return isValidAutoDeleteDays(stored) ? stored : envDefaultDays;
+  };
+
+  let cleanupRunning: Promise<string[]> | null = null;
+  const runCleanup = (): Promise<string[]> => {
+    if (cleanupRunning) return cleanupRunning;
+    cleanupRunning = (async () => {
+      const days = getAutoDeleteDays();
+      if (!(days > 0)) return [];
+      // Never sweep while the recordings drive is unavailable.
+      if (!(await ensureStorageMounted(config.recordingsDir))) return [];
+      const removed = await store.removeExpired(Date.now() - days * DAY_MS);
+      for (const rec of removed) {
+        try {
+          await store.deleteMediaFile(rec.fileName);
+        } catch (err) {
+          console.warn("[astro-dvr] Auto-delete could not remove file for " + rec.id + ":", err);
+        }
+      }
+      if (removed.length > 0) {
+        console.log("[astro-dvr] Auto-delete removed " + removed.length + " recording(s) older than " + days + " day(s)");
+      }
+      return removed.map((r) => r.id);
+    })().finally(() => {
+      cleanupRunning = null;
+    });
+    return cleanupRunning;
+  };
+
+  let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+
   const server = http.createServer(async (req, res) => {
     try {
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Headers": "Authorization, Content-Type",
-          "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+          "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
         });
         res.end();
         return;
@@ -131,6 +175,7 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
           totalBytes: disk.totalBytes,
           activeRecordings: recorder.getActiveCount(),
           scheduledRecordings: recorder.getScheduledCount(),
+          autoDeleteDays: getAutoDeleteDays(),
         });
         return;
       }
@@ -138,7 +183,60 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
       // GET /api/recordings
       if (req.method === "GET" && pathname === "/api/recordings") {
         const list = await recorder.listWithLiveStats();
-        sendJson(res, 200, { recordings: list.map(toPublicRecording) });
+        sendJson(res, 200, { recordings: list.map(toPublicRecording), autoDeleteDays: getAutoDeleteDays() });
+        return;
+      }
+
+      // GET /api/settings
+      if (req.method === "GET" && pathname === "/api/settings") {
+        sendJson(res, 200, { autoDeleteDays: getAutoDeleteDays() });
+        return;
+      }
+
+      // PATCH (or POST) /api/settings
+      if ((req.method === "PATCH" || req.method === "POST") && pathname === "/api/settings") {
+        let body: { autoDeleteDays?: unknown };
+        try {
+          body = await readJsonBody<{ autoDeleteDays?: unknown }>(req);
+        } catch {
+          sendJson(res, 400, { ok: false, error: "Invalid JSON body" });
+          return;
+        }
+        if (!isValidAutoDeleteDays(body.autoDeleteDays)) {
+          sendJson(res, 400, { ok: false, error: "Invalid autoDeleteDays: must be a non-negative integer (0 = never)" });
+          return;
+        }
+        await store.setSettings({ autoDeleteDays: body.autoDeleteDays });
+        const deleted = await runCleanup();
+        sendJson(res, 200, { ok: true, autoDeleteDays: getAutoDeleteDays(), autoDeleted: deleted.length });
+        return;
+      }
+
+      // PATCH /api/recordings/:id  { keep: boolean }
+      const patchMatch = /^\/api\/recordings\/([^/]+)$/.exec(pathname);
+      if (req.method === "PATCH" && patchMatch) {
+        const id = decodeURIComponent(patchMatch[1]);
+        if (!store.get(id)) {
+          sendJson(res, 404, { ok: false, error: "Recording not found" });
+          return;
+        }
+        let body: { keep?: unknown };
+        try {
+          body = await readJsonBody<{ keep?: unknown }>(req);
+        } catch {
+          sendJson(res, 400, { ok: false, error: "Invalid JSON body" });
+          return;
+        }
+        if (typeof body.keep !== "boolean") {
+          sendJson(res, 400, { ok: false, error: "Invalid keep: must be a boolean" });
+          return;
+        }
+        const updated = await store.setKeep(id, body.keep);
+        if (!updated) {
+          sendJson(res, 404, { ok: false, error: "Recording not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, recording: toPublicRecording(updated) });
         return;
       }
 
@@ -278,13 +376,24 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
         server.listen(config.port, config.host, () => {
           server.off("error", reject);
           recorder.startScheduler();
+          void runCleanup().catch((err) => console.warn("[astro-dvr] Auto-delete sweep failed:", err));
+          cleanupTimer = setInterval(() => {
+            void runCleanup().catch((err) => console.warn("[astro-dvr] Auto-delete sweep failed:", err));
+          }, config.cleanupIntervalMs && config.cleanupIntervalMs > 0 ? config.cleanupIntervalMs : DEFAULT_CLEANUP_INTERVAL_MS);
+          cleanupTimer.unref?.();
           const addr = server.address();
           const actualPort = typeof addr === "object" && addr ? addr.port : config.port;
           resolve({ host: config.host, port: actualPort });
         });
       });
     },
+    runCleanup,
+    getAutoDeleteDays,
     async close() {
+      if (cleanupTimer) {
+        clearInterval(cleanupTimer);
+        cleanupTimer = null;
+      }
       await recorder.shutdown();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },

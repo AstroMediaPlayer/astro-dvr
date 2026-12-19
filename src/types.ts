@@ -28,6 +28,8 @@ export interface RecordingRecord {
   postPadSec?: number;
   /** Planned start (before the actual start overwrote startAt), used to compute the next weekly occurrence. */
   scheduledStartAt?: string;
+  /** When true, auto-delete retention never removes this recording ("Do Not Delete"). */
+  keep?: boolean;
 }
 
 export interface PublicRecording {
@@ -45,6 +47,7 @@ export interface PublicRecording {
   error?: string;
   streamPath: string;
   recurrence?: RecordingRecurrence;
+  keep: boolean;
 }
 
 export interface StartRecordingInput {
@@ -80,4 +83,13 @@ export interface DvrConfig {
   defaultDurationMinutes: number;
   maxDurationMinutes: number;
   schedulerIntervalMs: number;
+  /** Default auto-delete retention in days (from AUTO_DELETE_DAYS). Default 14; 0 disables. */
+  autoDeleteDays?: number;
+  /** How often the auto-delete sweep runs. Default 15 minutes. */
+  cleanupIntervalMs?: number;
+}
+
+export interface DvrSettings {
+  /** Finished recordings older than this many days are auto-deleted unless marked keep. 0 = never. */
+  autoDeleteDays: number;
 }

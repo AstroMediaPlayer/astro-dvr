@@ -4,9 +4,18 @@ import type { PublicRecording, RecordingRecord } from "./types.js";
 
 const STATE_FILE = ".astro-dvr-state.json";
 
+export interface StoredSettings {
+  autoDeleteDays?: number;
+}
+
 interface PersistedState {
   version: 1;
   recordings: RecordingRecord[];
+  settings?: StoredSettings;
+}
+
+export function isValidAutoDeleteDays(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 36500;
 }
 
 export async function ensureStorageMounted(recordingsDir: string): Promise<boolean> {
@@ -92,6 +101,7 @@ export function toPublicRecording(rec: RecordingRecord): PublicRecording {
     fileName: rec.fileName,
     ...(rec.error ? { error: rec.error } : {}),
     ...(rec.recurrence ? { recurrence: rec.recurrence } : {}),
+    keep: rec.keep === true,
     streamPath: `/api/recordings/${encodeURIComponent(rec.id)}/stream`,
   };
 }
@@ -118,6 +128,7 @@ export class RecordingStore {
   private readonly statePath: string;
   private records = new Map<string, RecordingRecord>();
   private writeQueue: Promise<void> = Promise.resolve();
+  private settings: StoredSettings = {};
 
   constructor(
     public readonly recordingsDir: string,
@@ -140,6 +151,12 @@ export class RecordingStore {
       const parsed = JSON.parse(raw) as Partial<PersistedState>;
       if (Array.isArray(parsed.recordings)) {
         loaded = parsed.recordings.filter((r): r is RecordingRecord => Boolean(r && typeof r.id === "string"));
+      }
+      if (parsed.settings && typeof parsed.settings === "object") {
+        const days = parsed.settings.autoDeleteDays;
+        if (isValidAutoDeleteDays(days)) {
+          this.settings.autoDeleteDays = days;
+        }
       }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -187,6 +204,40 @@ export class RecordingStore {
     return sortRecordings(Array.from(this.records.values()));
   }
 
+  getSettings(): StoredSettings {
+    return { ...this.settings };
+  }
+
+  async setSettings(patch: StoredSettings): Promise<void> {
+    if (patch.autoDeleteDays !== undefined) {
+      this.settings.autoDeleteDays = patch.autoDeleteDays;
+    }
+    await this.save();
+  }
+
+  async setKeep(id: string, keep: boolean): Promise<RecordingRecord | undefined> {
+    const rec = this.records.get(id);
+    if (!rec) return undefined;
+    rec.keep = keep;
+    await this.save();
+    return rec;
+  }
+
+  /** Remove finished, unlocked recordings older than cutoffMs. Returns removed records. */
+  async removeExpired(cutoffMs: number): Promise<RecordingRecord[]> {
+    const removed: RecordingRecord[] = [];
+    for (const rec of Array.from(this.records.values())) {
+      if (rec.status !== "completed" && rec.status !== "failed") continue;
+      if (rec.keep === true) continue;
+      const stamp = Date.parse(rec.endAt) || Date.parse(rec.startAt) || Date.parse(rec.createdAt);
+      if (!Number.isFinite(stamp) || stamp >= cutoffMs) continue;
+      this.records.delete(rec.id);
+      removed.push(rec);
+    }
+    if (removed.length > 0) await this.save();
+    return removed;
+  }
+
   async upsert(record: RecordingRecord): Promise<void> {
     this.records.set(record.id, record);
     await this.save();
@@ -230,6 +281,7 @@ export class RecordingStore {
     const snapshot: PersistedState = {
       version: 1,
       recordings: Array.from(this.records.values()),
+      ...(Object.keys(this.settings).length > 0 ? { settings: { ...this.settings } } : {}),
     };
     const payload = JSON.stringify(snapshot, null, 2);
     const tmpPath = `${this.statePath}.${process.pid}.${Date.now()}.tmp`;

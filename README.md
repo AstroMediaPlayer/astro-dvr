@@ -10,6 +10,7 @@ Run it on your NAS (Synology, QNAP, Unraid, TrueNAS, Raspberry Pi), a Linux/Wind
 - **HTTP Range streaming** (`206 Partial Content`) for instant scrubbing on Apple TV and iPhone
 - **Prebuilt multi-arch Docker image** (`linux/amd64` and `linux/arm64`): `ghcr.io/astromediaplayer/astro-dvr:latest`
 - **Optional LAN token authentication** (`ASTRO_DVR_TOKEN`)
+- **Auto-delete old recordings** after 14 days by default (configurable, or `Never`), while recordings marked **Do Not Delete** (Keep) are always kept
 
 ## Quick Setup (About 2 Minutes)
 
@@ -27,6 +28,7 @@ cd astro-dvr
 2. Edit `docker-compose.yml`:
    - Set `TZ=` to your timezone (for example `America/New_York`).
    - Change the left side of `./recordings:/recordings` to your recordings folder.
+   - Optional: change `AUTO_DELETE_DAYS=14` to another number of days, or `0` to never auto-delete.
    - Optional: set `ASTRO_DVR_TOKEN=` to a password if you want to require authentication. Leave it blank for the easiest Apple TV setup.
 
    Suggested recordings folders:
@@ -110,6 +112,13 @@ On macOS, if the recordings folder is on an external drive, allow access if macO
 - **Record now or schedule:** long-press a channel on Apple TV (or open a show in the TV Guide on iPhone) and choose **Record Now** or **Schedule** → **Record Once** / **Record Every Week**.
 - **Watch recordings:** open **DVR Recordings** from the Apple TV **Library** sidebar or the iPhone **Home** screen.
 
+## Auto-Delete & Do Not Delete
+
+- By default, finished recordings (completed or failed) are automatically deleted **14 days** after they finish. The server checks on startup and every 15 minutes.
+- To protect a recording, open **DVR Recordings** in Astro and tap **Keep**. It is then marked **Do Not Delete** and is never removed by auto-delete (you can still delete it manually).
+- Change the retention period in Astro under **Settings → DVR Server → Auto-Delete Recordings** (`7 days`, `14 days`, `30 days`, `Never`), or set `AUTO_DELETE_DAYS` in the server environment. A value chosen in the app is saved on the server and survives restarts.
+- Scheduled and in-progress recordings are never auto-deleted.
+
 ## HTTP API
 
 | Method | Path | Description |
@@ -119,6 +128,9 @@ On macOS, if the recordings folder is on an external drive, allow access if macO
 | `POST` | `/api/recordings/start` | Start an immediate recording |
 | `POST` | `/api/recordings/schedule` | Schedule a future recording. Optional `"recurrence": "weekly"` records the same show every week at the same local weekday and time (kept across daylight-saving changes). Deleting or stopping a scheduled weekly recording cancels the series. |
 | `POST` | `/api/recordings/:id/stop` | Cleanly finalize an active recording (or cancel a scheduled one) |
+| `PATCH` | `/api/recordings/:id` | Body `{ "keep": true }` marks a recording **Do Not Delete** (`false` unlocks it); returns the updated recording |
+| `GET` | `/api/settings` | Returns `{ "autoDeleteDays": 14 }` (`0` = never auto-delete) |
+| `PATCH` | `/api/settings` | Body `{ "autoDeleteDays": 30 }` saves the retention period, runs a cleanup sweep, and returns `{ "autoDeleteDays": 30 }` |
 | `DELETE` | `/api/recordings/:id` | Stop (if active), remove record, and delete the `.ts` file |
 | `GET` | `/api/recordings/:id/stream` | Stream recording (`video/mp2t`) with HTTP `Range` support |
 
@@ -132,4 +144,5 @@ On macOS, if the recordings folder is on an external drive, allow access if macO
 - `FFMPEG_PATH` (default `ffmpeg`)
 - `DEFAULT_DURATION_MINUTES` (default `120`)
 - `MAX_DURATION_MINUTES` (default `720`)
+- `AUTO_DELETE_DAYS` (default `14`; auto-delete finished recordings older than this many days unless marked Do Not Delete; `0` disables)
 - `TZ` (timezone used for weekly schedules, e.g. `America/New_York`)
