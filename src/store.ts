@@ -127,7 +127,6 @@ export class RecordingStore {
   }
 
   async init(): Promise<void> {
-    await ensureStorageMounted(this.recordingsDir);
     try {
       await mkdir(this.stateDir, { recursive: true });
     } catch {

@@ -100,9 +100,19 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
 
       // GET /health
       if (req.method === "GET" && pathname === "/health") {
+        let storageTimedOut = false;
+        const mountedCheck = Promise.race([
+          ensureStorageMounted(config.recordingsDir),
+          new Promise<boolean>((resolve) =>
+            setTimeout(() => {
+              storageTimedOut = true;
+              resolve(false);
+            }, 1500)
+          ),
+        ]);
         const [ffmpegOk, storageMounted] = await Promise.all([
           recorder.checkFfmpeg(),
-          ensureStorageMounted(config.recordingsDir),
+          mountedCheck,
         ]);
         const disk = storageMounted
           ? await getDiskStats(config.recordingsDir)
@@ -113,6 +123,9 @@ export async function createDvrServer(config: DvrConfig): Promise<DvrServerInsta
           version: VERSION,
           ffmpeg: ffmpegOk,
           storageMounted,
+          ...(storageTimedOut
+            ? { storageWarning: "Storage access timed out — check drive mount or macOS Files & Folders permission" }
+            : {}),
           recordingsDir: config.recordingsDir,
           freeBytes: disk.freeBytes,
           totalBytes: disk.totalBytes,
