@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import { stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import {
   buildRecordingFileName,
   ensureStorageMounted,
@@ -43,15 +44,36 @@ export function isValidStreamUrl(urlStr: string): boolean {
   }
 }
 
+export const DEFAULT_USER_AGENT = "VLC/3.0.21 LibVLC/3.0.21";
+
+/** TLS certificate checks for https inputs are off unless ASTRO_DVR_TLS_VERIFY=1. */
+export function tlsVerifyDisabled(): boolean {
+  return process.env.ASTRO_DVR_TLS_VERIFY !== "1";
+}
+
+/** Point OpenSSL at the macOS CA bundle when the caller did not choose one. */
+export function ffmpegEnv(base: NodeJS.ProcessEnv = process.env, exists: (p: string) => boolean = existsSync): NodeJS.ProcessEnv {
+  const env = { ...base };
+  if (!env.SSL_CERT_FILE && exists("/etc/ssl/cert.pem")) env.SSL_CERT_FILE = "/etc/ssl/cert.pem";
+  return env;
+}
+
 export function buildFfmpegArgs(
   streamUrl: string,
   outputPath: string,
   headers?: Record<string, string>
 ): string[] {
   const args: string[] = ["-hide_banner", "-loglevel", "error"];
-  if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://")) {
+  const isHttp = streamUrl.startsWith("http://") || streamUrl.startsWith("https://");
+  if (isHttp) {
     args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
   }
+  // Static macOS FFmpeg builds (OpenSSL) look for CAs under a build-time path missing on the Mac,
+  // and some stream hosts use mismatched/self-signed certificates, so https inputs skip verification by default.
+  if (streamUrl.startsWith("https://") && tlsVerifyDisabled()) {
+    args.push("-tls_verify", "0");
+  }
+  const hasUa = !!headers && Object.keys(headers).some((k) => k.toLowerCase() === "user-agent");
   if (headers && typeof headers === "object") {
     const entries = Object.entries(headers).filter(
       ([k, v]) => typeof k === "string" && typeof v === "string" && k.trim().length > 0
@@ -66,6 +88,8 @@ export function buildFfmpegArgs(
       args.push("-headers", headerStr);
     }
   }
+  // Many live stream servers reject FFmpeg's default Lavf/... User-Agent.
+  if (isHttp && !hasUa) args.push("-user_agent", DEFAULT_USER_AGENT);
   args.push("-i", streamUrl, "-c", "copy", "-f", "mpegts", "-y", outputPath);
   return args;
 }
@@ -326,6 +350,7 @@ export class DvrRecorder {
     const args = buildFfmpegArgs(record.streamUrl ?? "", outputPath, record.headers);
     const child = spawn(this.config.ffmpegPath, args, {
       stdio: ["pipe", "ignore", "pipe"],
+      env: ffmpegEnv(),
     });
 
     const stderrChunks: string[] = [];
