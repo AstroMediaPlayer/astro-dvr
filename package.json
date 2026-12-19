@@ -1,0 +1,16 @@
+{
+  "name": "astro-dvr",
+  "version": "1.0.0",
+  "description": "Lightweight personal DVR companion server for Astro TV and Astro Player",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "bun build src/index.ts --target=node --outfile=dist/index.js",
+    "start": "node dist/index.js",
+    "dev": "bun run src/index.ts",
+    "test": "bun test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

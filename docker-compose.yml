@@ -1,0 +1,15 @@
+services:
+  astro-dvr:
+    build: .
+    container_name: astro-dvr
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - TZ=America/New_York
+      # Optional: set a secret token if you want to require authentication on your LAN.
+      # Leave blank for open LAN access (easiest on Apple TV).
+      - ASTRO_DVR_TOKEN=
+      - RECORDINGS_DIR=/recordings
+    volumes:
+      - ./recordings:/recordings

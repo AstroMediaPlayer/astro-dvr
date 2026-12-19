@@ -1,0 +1,279 @@
+import { createReadStream } from "node:fs";
+import { stat, statfs } from "node:fs/promises";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { DvrRecorder } from "./recorder.js";
+import {
+  ensureStorageMounted,
+  RecordingStore,
+  resolveSafeFilePath,
+  toPublicRecording,
+} from "./store.js";
+import type { DvrConfig, ScheduleRecordingInput, StartRecordingInput } from "./types.js";
+
+export const VERSION = "1.0.0";
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload),
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  });
+  res.end(payload);
+}
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 1024 * 1024) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {} as T;
+  return JSON.parse(text) as T;
+}
+
+function isAuthorized(req: IncomingMessage, url: URL, expectedToken: string): boolean {
+  if (!expectedToken) return true;
+  const auth = req.headers.authorization || "";
+  if (auth.startsWith("Bearer ") && auth.slice(7).trim() === expectedToken) {
+    return true;
+  }
+  const queryToken = url.searchParams.get("token");
+  if (queryToken && queryToken === expectedToken) {
+    return true;
+  }
+  return false;
+}
+
+async function getDiskStats(dir: string): Promise<{ freeBytes: number; totalBytes: number }> {
+  try {
+    const info = await statfs(dir);
+    return {
+      freeBytes: Number(info.bavail) * Number(info.bsize),
+      totalBytes: Number(info.blocks) * Number(info.bsize),
+    };
+  } catch {
+    return { freeBytes: 0, totalBytes: 0 };
+  }
+}
+
+export interface DvrServerInstance {
+  server: http.Server;
+  store: RecordingStore;
+  recorder: DvrRecorder;
+  start(): Promise<{ host: string; port: number }>;
+  close(): Promise<void>;
+}
+
+export async function createDvrServer(config: DvrConfig): Promise<DvrServerInstance> {
+  const store = new RecordingStore(config.recordingsDir, config.stateDir);
+  await store.init();
+  const recorder = new DvrRecorder(store, config);
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Headers": "Authorization, Content-Type",
+          "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        });
+        res.end();
+        return;
+      }
+
+      const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      const pathname = url.pathname;
+
+      if (!isAuthorized(req, url, config.token)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      // GET /health
+      if (req.method === "GET" && pathname === "/health") {
+        const [ffmpegOk, storageMounted] = await Promise.all([
+          recorder.checkFfmpeg(),
+          ensureStorageMounted(config.recordingsDir),
+        ]);
+        const disk = storageMounted
+          ? await getDiskStats(config.recordingsDir)
+          : { freeBytes: 0, totalBytes: 0 };
+        sendJson(res, 200, {
+          ok: true,
+          name: "astro-dvr",
+          version: VERSION,
+          ffmpeg: ffmpegOk,
+          storageMounted,
+          recordingsDir: config.recordingsDir,
+          freeBytes: disk.freeBytes,
+          totalBytes: disk.totalBytes,
+          activeRecordings: recorder.getActiveCount(),
+          scheduledRecordings: recorder.getScheduledCount(),
+        });
+        return;
+      }
+
+      // GET /api/recordings
+      if (req.method === "GET" && pathname === "/api/recordings") {
+        const list = await recorder.listWithLiveStats();
+        sendJson(res, 200, { recordings: list.map(toPublicRecording) });
+        return;
+      }
+
+      // POST /api/recordings/start
+      if (req.method === "POST" && pathname === "/api/recordings/start") {
+        const body = await readJsonBody<StartRecordingInput>(req);
+        const rec = await recorder.startRecording(body);
+        sendJson(res, 201, { ok: true, recording: toPublicRecording(rec) });
+        return;
+      }
+
+      // POST /api/recordings/schedule
+      if (req.method === "POST" && pathname === "/api/recordings/schedule") {
+        const body = await readJsonBody<ScheduleRecordingInput>(req);
+        const rec = await recorder.scheduleRecording(body);
+        sendJson(res, 201, { ok: true, recording: toPublicRecording(rec) });
+        return;
+      }
+
+      // POST /api/recordings/:id/stop
+      const stopMatch = /^\/api\/recordings\/([^/]+)\/stop$/.exec(pathname);
+      if (req.method === "POST" && stopMatch) {
+        const id = decodeURIComponent(stopMatch[1]);
+        const rec = await recorder.stopRecording(id);
+        sendJson(res, 200, { ok: true, recording: toPublicRecording(rec) });
+        return;
+      }
+
+      // GET / HEAD /api/recordings/:id/stream
+      const streamMatch = /^\/api\/recordings\/([^/]+)\/stream$/.exec(pathname);
+      if ((req.method === "GET" || req.method === "HEAD") && streamMatch) {
+        const id = decodeURIComponent(streamMatch[1]);
+        const rec = store.get(id);
+        if (!rec) {
+          sendJson(res, 404, { ok: false, error: "Recording not found" });
+          return;
+        }
+        const filePath = resolveSafeFilePath(config.recordingsDir, rec.fileName);
+        if (!filePath) {
+          sendJson(res, 400, { ok: false, error: "Invalid recording file path" });
+          return;
+        }
+        let fileStat;
+        try {
+          fileStat = await stat(filePath);
+        } catch {
+          sendJson(res, 404, { ok: false, error: "Recording file not found on disk" });
+          return;
+        }
+        const fileSize = fileStat.size;
+        const rangeHeader = req.headers.range;
+
+        if (rangeHeader) {
+          const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+          if (!match) {
+            res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+            res.end();
+            return;
+          }
+          let start = match[1] ? parseInt(match[1], 10) : 0;
+          let end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
+          if (!match[1] && match[2]) {
+            const suffix = parseInt(match[2], 10);
+            start = Math.max(0, fileSize - suffix);
+            end = fileSize - 1;
+          }
+          if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= fileSize) {
+            res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+            res.end();
+            return;
+          }
+          end = Math.min(end, fileSize - 1);
+          const chunkSize = end - start + 1;
+          res.writeHead(206, {
+            "Content-Type": "video/mp2t",
+            "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": chunkSize,
+            "Access-Control-Allow-Origin": "*",
+          });
+          if (req.method === "HEAD") {
+            res.end();
+            return;
+          }
+          createReadStream(filePath, { start, end }).pipe(res);
+          return;
+        }
+
+        res.writeHead(200, {
+          "Content-Type": "video/mp2t",
+          "Content-Length": fileSize,
+          "Accept-Ranges": "bytes",
+          "Access-Control-Allow-Origin": "*",
+        });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        createReadStream(filePath).pipe(res);
+        return;
+      }
+
+      // DELETE /api/recordings/:id
+      const deleteMatch = /^\/api\/recordings\/([^/]+)$/.exec(pathname);
+      if (req.method === "DELETE" && deleteMatch) {
+        const id = decodeURIComponent(deleteMatch[1]);
+        const ok = await recorder.deleteRecording(id);
+        if (!ok) {
+          sendJson(res, 404, { ok: false, error: "Recording not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, deleted: id });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: "Not found" });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Internal server error";
+      const status = msg.startsWith("Storage not mounted")
+        ? 503
+        : msg.startsWith("Invalid") || msg.includes("past")
+          ? 400
+          : msg === "Recording not found"
+            ? 404
+            : 500;
+      sendJson(res, status, { ok: false, error: msg });
+    }
+  });
+
+  return {
+    server,
+    store,
+    recorder,
+    start() {
+      return new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(config.port, config.host, () => {
+          server.off("error", reject);
+          recorder.startScheduler();
+          const addr = server.address();
+          const actualPort = typeof addr === "object" && addr ? addr.port : config.port;
+          resolve({ host: config.host, port: actualPort });
+        });
+      });
+    },
+    async close() {
+      await recorder.shutdown();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
